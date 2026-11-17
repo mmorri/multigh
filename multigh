@@ -68,10 +68,20 @@ ensure_git_repo() {
     fi
 }
 
+# Profile names are validated at every entry point so a crafted name can never
+# break out of a jq filter, sed range, or grep pattern downstream.
+validate_profile_name() {
+    local name="$1"
+    if [[ ! "$name" =~ ^[a-zA-Z0-9_-]+$ ]]; then
+        print_error "Profile name can only contain letters, numbers, hyphens, and underscores"
+        exit 1
+    fi
+}
+
 # Get profile data
 get_profile() {
     local name="$1"
-    jq -r ".profiles.\"$name\" // empty" "$PROFILES_FILE"
+    jq -r --arg name "$name" '.profiles[$name] // empty' "$PROFILES_FILE"
 }
 
 # Check if profile exists
@@ -93,8 +103,8 @@ add_ssh_config_entry() {
         chmod 600 "$SSH_CONFIG"
     fi
 
-    # Check if entry already exists
-    if grep -q "# MultiGH Profile: $profile_name" "$SSH_CONFIG" 2>/dev/null; then
+    # Check if entry already exists (-F: literal match, never a regex)
+    if grep -qF -- "# MultiGH Profile: $profile_name" "$SSH_CONFIG" 2>/dev/null; then
         return 0
     fi
 
@@ -119,28 +129,17 @@ remove_ssh_config_entry() {
         return 0
     fi
 
-    # Remove the entry (including blank line before it)
-    # Use sed to remove the block
+    # Remove the entry block (marker + the 5 config lines add_ssh_config_entry
+    # writes). Literal string comparison only — the name can never act as a
+    # pattern here. Writes to a temp file, then moves it over the original.
     local temp_file
     temp_file=$(mktemp)
 
     awk -v profile="$profile_name" '
-        /^# MultiGH Profile:/ {
-            if ($4 == profile) {
-                skip = 1
-                next
-            }
-        }
-        skip && /^$/ { skip = 0; next }
-        skip && /^Host / { skip = 0 }
-        skip && /^#/ && !/IdentitiesOnly/ { skip = 0 }
-        !skip { print }
-    ' "$SSH_CONFIG" > "$temp_file"
-
-    # Also remove the 5-line block more reliably
-    sed -i "/# MultiGH Profile: $profile_name/,/IdentitiesOnly yes/d" "$SSH_CONFIG"
-
-    rm -f "$temp_file"
+        index($0, "# MultiGH Profile: " profile) == 1 { skip = 6; next }
+        skip > 0 { skip--; next }
+        { print }
+    ' "$SSH_CONFIG" > "$temp_file" && mv "$temp_file" "$SSH_CONFIG"
 }
 
 # ============================================================
@@ -191,10 +190,7 @@ cmd_add() {
     fi
 
     # Validate profile name (alphanumeric, hyphens, underscores only)
-    if [[ ! "$name" =~ ^[a-zA-Z0-9_-]+$ ]]; then
-        print_error "Profile name can only contain letters, numbers, hyphens, and underscores"
-        exit 1
-    fi
+    validate_profile_name "$name"
 
     ensure_init
 
@@ -232,7 +228,9 @@ cmd_add() {
     else
         echo ""
         print_info "Generating SSH key..."
-        ssh-keygen -t ed25519 -C "$git_email" -f "$ssh_key_path" -N "" -q
+        # Set MULTIGH_PASSPHRASE to protect the key; empty default keeps the
+        # previous non-interactive behavior (documented passphrase-less risk).
+        ssh-keygen -t ed25519 -C "$git_email" -f "$ssh_key_path" -N "${MULTIGH_PASSPHRASE:-}" -q
         chmod 600 "$ssh_key_path"
         chmod 644 "${ssh_key_path}.pub"
         print_success "SSH key generated at $ssh_key_path"
@@ -312,6 +310,8 @@ cmd_use() {
         echo "Usage: multigh use <profile-name>"
         exit 1
     fi
+
+    validate_profile_name "$name"
 
     ensure_init
     ensure_git_repo
@@ -423,6 +423,8 @@ cmd_remove() {
         exit 1
     fi
 
+    validate_profile_name "$name"
+
     ensure_init
 
     if ! profile_exists "$name"; then
@@ -492,6 +494,8 @@ cmd_default() {
         fi
         exit 0
     fi
+
+    validate_profile_name "$name"
 
     if ! profile_exists "$name"; then
         print_error "Profile '$name' does not exist"
